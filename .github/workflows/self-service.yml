@@ -1,0 +1,112 @@
+name: "Self-Service Infrastructure"
+
+# The single entry point for all self-service provisioning requests.
+# Users trigger this workflow from the GitHub Actions UI, select a
+# template and environment, and the appropriate per-template workflow runs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      template:
+        description: "Infrastructure template to provision"
+        required: true
+        type: choice
+        options:
+          - network
+          - compute
+          - compute-db
+          - container
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+      action:
+        description: "Action to perform"
+        required: true
+        type: choice
+        options: [plan, apply, destroy]
+        default: plan
+
+permissions:
+  id-token: write
+  contents: read
+  actions: write   # needed to trigger the per-template workflow
+
+jobs:
+  dispatch:
+    name: "Route → ${{ github.event.inputs.template }} / ${{ github.event.inputs.environment }}"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        run: |
+          TEMPLATE="${{ github.event.inputs.template }}"
+          ENV="${{ github.event.inputs.environment }}"
+          ACTION="${{ github.event.inputs.action }}"
+
+          valid_templates=("network" "compute" "compute-db" "container")
+          valid_envs=("dev" "staging" "prod")
+          valid_actions=("plan" "apply" "destroy")
+
+          check() {
+            local val="$1"; shift
+            for v in "$@"; do [[ "$val" == "$v" ]] && return 0; done
+            return 1
+          }
+
+          check "$TEMPLATE" "${valid_templates[@]}" || { echo "::error::Invalid template '$TEMPLATE'"; exit 1; }
+          check "$ENV"      "${valid_envs[@]}"      || { echo "::error::Invalid environment '$ENV'"; exit 1; }
+          check "$ACTION"   "${valid_actions[@]}"   || { echo "::error::Invalid action '$ACTION'"; exit 1; }
+
+          # Destroy requires explicit prod approval — enforced via GitHub environment rules
+          if [[ "$ACTION" == "destroy" && "$ENV" == "prod" ]]; then
+            echo "::warning::Destroy on prod requires environment approval. Ensure protection rules are configured."
+          fi
+
+          echo "✅ Inputs validated: template=$TEMPLATE env=$ENV action=$ACTION"
+
+      - name: Log request
+        run: |
+          echo "## Self-Service Request" >> "$GITHUB_STEP_SUMMARY"
+          echo ""                         >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |"        >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|"        >> "$GITHUB_STEP_SUMMARY"
+          echo "| Template | ${{ github.event.inputs.template }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Environment | ${{ github.event.inputs.environment }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Action | ${{ github.event.inputs.action }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Requested by | @${{ github.actor }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Run | [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Route to template workflow
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const template   = '${{ github.event.inputs.template }}';
+            const environment = '${{ github.event.inputs.environment }}';
+            const action     = '${{ github.event.inputs.action }}';
+
+            const workflowMap = {
+              network:    'templates/network/.github/workflows/deploy.yml',
+              compute:    'templates/compute/.github/workflows/deploy.yml',
+              'compute-db': 'templates/compute-db/.github/workflows/deploy.yml',
+              container:  'templates/container/.github/workflows/deploy.yml',
+            };
+
+            const workflow = workflowMap[template];
+            if (!workflow) {
+              core.setFailed(`No workflow mapped for template '${template}'`);
+              return;
+            }
+
+            console.log(`Dispatching: ${workflow} → env=${environment} action=${action}`);
+
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              workflow_id: workflow,
+              ref: context.ref,
+              inputs: { environment, action },
+            });
+
+            core.notice(`Dispatched ${template} workflow for ${environment}/${action}. Check Actions tab for progress.`);

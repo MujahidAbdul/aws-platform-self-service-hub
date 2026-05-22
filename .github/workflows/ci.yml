@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "templates/**"
+      - ".github/workflows/**"
+  push:
+    branches: [main]
+    paths:
+      - "templates/**"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-templates:
+    name: Validate / ${{ matrix.template }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        template: [network, compute, compute-db, container]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.0"
+
+      - name: Terraform Init (no backend)
+        working-directory: templates/${{ matrix.template }}
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        working-directory: templates/${{ matrix.template }}
+        run: terraform validate
+
+      - name: Terraform Format Check
+        working-directory: templates/${{ matrix.template }}
+        run: terraform fmt -check -recursive -diff
+
+  validate-workflows:
+    name: Validate Workflow YAML
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install yamllint
+        run: pip install yamllint --break-system-packages
+      - name: Lint all workflows
+        run: |
+          yamllint -d '{extends: relaxed, rules: {line-length: {max: 180}}}' \
+            .github/workflows/*.yml \
+            templates/**/.github/workflows/*.yml
+
+  tflint:
+    name: TFLint / ${{ matrix.template }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        template: [network, compute, compute-db, container]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: latest
+      - name: Init tflint
+        working-directory: templates/${{ matrix.template }}
+        run: tflint --init
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Run tflint
+        working-directory: templates/${{ matrix.template }}
+        run: |
+          tflint \
+            --enable-rule=terraform_documented_variables \
+            --enable-rule=terraform_documented_outputs \
+            --enable-rule=terraform_naming_convention
+
+  checkov:
+    name: Checkov Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: templates/
+          framework: terraform
+          quiet: true
+          soft_fail: false
+          output_format: cli
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    needs: [validate-templates, validate-workflows, tflint, checkov]
+    if: always()
+    steps:
+      - name: Evaluate
+        run: |
+          results=(
+            "validate=${{ needs.validate-templates.result }}"
+            "workflows=${{ needs.validate-workflows.result }}"
+            "tflint=${{ needs.tflint.result }}"
+            "checkov=${{ needs.checkov.result }}"
+          )
+          failed=()
+          for r in "${results[@]}"; do
+            [[ "${r##*=}" != "success" ]] && failed+=("${r%%=*}")
+          done
+          [[ ${#failed[@]} -gt 0 ]] && { echo "::error::CI failed: ${failed[*]}"; exit 1; }
+          echo "✅ All CI checks passed."
